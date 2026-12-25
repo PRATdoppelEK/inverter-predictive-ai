@@ -1,18 +1,20 @@
 """
-Inverter Predictive AI — Hugging Face Spaces
-Self-contained app (no external dependencies except numpy/pandas/streamlit)
+Inverter Predictive AI: Streamlit demo
+Self-contained app (numpy, pandas, altair and streamlit only)
 
 Demonstrates:
-    - DC-link Capacitor aging health scoring
-    - IGBT thermal health scoring
-    - Fan bearing health scoring
-    - Insulation resistance monitoring
-    - Fleet health dashboard with synthetic demo data
+    - Health scoring for DC-link capacitor, IGBT module, fan and insulation
+    - One year of synthetic sensor history for a 20-unit fleet, where each
+      part wears for its own reasons (age, heat, load, dust, humidity)
+    - A trend forecast, checked against a "nothing changes" baseline
+
+All data is synthetic. The scores are hand-weighted formulas, not trained models.
 
 Author: Prateek Gaur
 Project: inverter-predictive-ai
 """
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -27,11 +29,12 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    .metric-card { background:#f8fafc; border-radius:8px; padding:12px; margin:4px; }
-    .alert-p0 { background:#fee2e2; border-left:4px solid #ef4444; padding:10px 14px; border-radius:4px; margin:4px 0; }
-    .alert-p1 { background:#ffedd5; border-left:4px solid #f97316; padding:10px 14px; border-radius:4px; margin:4px 0; }
-    .alert-p2 { background:#fef9c3; border-left:4px solid #eab308; padding:10px 14px; border-radius:4px; margin:4px 0; }
-    .alert-ok  { background:#dcfce7; border-left:4px solid #16a34a; padding:10px 14px; border-radius:4px; margin:4px 0; }
+    .alert-p0, .alert-p1, .alert-p2, .alert-ok {
+        color:#1f2937; padding:10px 14px; border-radius:4px; margin:4px 0; }
+    .alert-p0 { background:#fee2e2; border-left:4px solid #dc2626; }
+    .alert-p1 { background:#ffedd5; border-left:4px solid #ea580c; }
+    .alert-p2 { background:#fef9c3; border-left:4px solid #ca8a04; }
+    .alert-ok { background:#dcfce7; border-left:4px solid #16a34a; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -81,135 +84,290 @@ def get_priority(health):
     if health < 85:  return "P3", "🔵 MONITOR"
     return "P4", "✅ OK"
 
-def get_rul(health, component="general"):
-    lifetimes = {"cap": 365*15, "igbt": 365*20, "fan": 365*5, "ins": 365*10, "general": 365*10}
-    base = lifetimes.get(component, 365*10)
-    return max(0, int(base * (health/100)**2))
+# ── Synthetic fleet ───────────────────────────────────────────────────────────
 
-# ── Generate synthetic fleet data ─────────────────────────────────────────────
+DAYS = 365
+ACTION_LIMIT = 50          # below this a unit is P1 or P0
+PARTS = {"cap": "Capacitor", "igbt": "IGBT", "fan": "Fan", "ins": "Insulation"}
+MODES = {
+    "cap": "Capacitor ageing",
+    "igbt": "Thermal fatigue",
+    "fan": "Fan bearing wear",
+    "ins": "Insulation breakdown",
+}
+ACTIONS = {
+    "cap": "Measure ESR on site, order a DC-link capacitor bank",
+    "igbt": "Check heatsink and thermal paste, plan a module swap",
+    "fan": "Replace the fan, clean the air filters",
+    "ins": "Check for moisture, repeat the insulation test",
+}
+# Illustrative site conditions; 1.0 = average
+SITES = {
+    "Rajasthan":   {"heat": 1.25, "dust": 1.45, "humidity": 0.70},
+    "Gujarat":     {"heat": 1.15, "dust": 1.15, "humidity": 1.10},
+    "Maharashtra": {"heat": 1.00, "dust": 0.95, "humidity": 1.15},
+    "Karnataka":   {"heat": 0.90, "dust": 0.85, "humidity": 0.95},
+    "Tamil Nadu":  {"heat": 1.05, "dust": 0.80, "humidity": 1.45},
+}
+
+
+def part_scores(wear):
+    """Turn the wear of each part (0 = new, 1 = worn out) into readings and score them."""
+    c, i, f, n = (float(np.clip(wear[p], 0, 1)) for p in PARTS)
+    return {
+        "cap":  capacitor_health(5 + 20*c, 1000 - 250*c, 8 + 12*c, 45 + 30*c),
+        "igbt": igbt_health(95 + 55*i, 120 + 160*i, 0.15 + 0.17*i, 1.8 + 0.7*i),
+        "fan":  fan_health(2800 - 600*f, 1.5 + 5.5*f, 1.2 + 0.7*f, 35 + 45*f),
+        "ins":  insulation_health(100 - 90*n, 2 + 48*n, 4.0 - 3.0*n),
+    }
+
 
 @st.cache_data
-def generate_fleet_demo():
+def generate_history():
+    """One year of daily health scores for 20 units, one row per unit and day."""
     rng = np.random.default_rng(42)
+    models = ["PCS-50kW", "PCS-100kW", "PCS-250kW", "PCS-500kW"]
+    rows = []
+    for u in range(20):
+        site = list(SITES)[u % len(SITES)]
+        env = SITES[site]
+        model = str(rng.choice(models))
+        age = rng.uniform(1.5, 11.0)            # years in service
+        load = rng.uniform(0.7, 1.3)
+        fan_age = min(age, rng.uniform(0.4, 5.0))   # fans are replaced more often
+        luck = dict(zip(PARTS, rng.lognormal(0.0, 0.35, 4)))
+        # wear today: years in service / typical life, sped up by the site and the load
+        today = {
+            "cap":  age / 17 * env["heat"] * load * luck["cap"],
+            "igbt": age / 17 * env["heat"]**0.5 * load**2 * luck["igbt"],
+            "fan":  fan_age / 7 * env["dust"] * luck["fan"],
+            "ins":  age / 26 * env["humidity"]**1.5 * luck["ins"],
+        }
+        years = {"cap": age, "igbt": age, "fan": fan_age, "ins": age}
+        noise = dict.fromkeys(PARTS, 0.0)
+        for d in range(DAYS):
+            back = (DAYS - 1 - d) / 365
+            wear = {}
+            for p in PARTS:
+                noise[p] = 0.8 * noise[p] + rng.normal(0, 0.006)
+                if years[p] > back:
+                    level = min(today[p], 0.97) * ((years[p] - back) / years[p]) ** 1.8
+                else:
+                    level = 0.75      # the old fan, before it was replaced
+                wear[p] = level + noise[p]
+            s = part_scores(wear)
+            rows.append({
+                "unit_id": f"INV-{u+1:03d}", "model": model, "site": site,
+                "age_years": round(age, 1), "day": d - DAYS + 1, **s,
+                "health": overall_health(*s.values()),
+            })
+    return pd.DataFrame(rows)
+
+
+def forecast(health, days_ahead, window=60):
+    """Straight line through the last `window` days, extended `days_ahead`."""
+    y = np.asarray(health, dtype=float)[-window:]
+    slope, start = np.polyfit(np.arange(len(y)), y, 1)
+    return float(np.clip(start + slope * (len(y) - 1 + days_ahead), 0, 100))
+
+
+def days_to_limit(health, limit=ACTION_LIMIT, horizon=365):
+    """Days until the trend reaches the limit; 0 = already there, None = not within a year."""
+    if np.mean(np.asarray(health, dtype=float)[-7:]) < limit:
+        return 0
+    for d in range(1, horizon + 1):
+        if forecast(health, d) < limit:
+            return d
+    return None
+
+
+@st.cache_data
+def fleet_today():
+    """The current state of every unit, worst first."""
     units = []
-    models_list = ["PCS-50kW", "PCS-100kW", "PCS-250kW", "PCS-500kW"]
-    sites = ["Rajasthan", "Gujarat", "Maharashtra", "Karnataka", "Tamil Nadu"]
-
-    for i in range(20):
-        deg = rng.uniform(0.0, 0.95)
-        cap_h  = capacitor_health(5+20*deg, 1000-250*deg, 8+12*deg, 45+30*deg)
-        igbt_h = igbt_health(95+55*deg, 120+160*deg, 0.15+0.17*deg, 1.8+0.7*deg)
-        fan_h  = fan_health(2800-600*deg, 1.5+5.5*deg, 1.2+0.7*deg, 35+45*deg)
-        ins_h  = insulation_health(100-90*deg, 2+48*deg, 4.0-3.0*deg)
-        ov_h   = overall_health(cap_h, igbt_h, fan_h, ins_h)
-        pri, label = get_priority(ov_h)
-
+    for unit_id, h in generate_history().groupby("unit_id"):
+        now = h.iloc[-1]
+        weakest = min(PARTS, key=lambda p: now[p])
+        pri, label = get_priority(now["health"])
+        left = days_to_limit(h["health"])
         units.append({
-            "unit_id":      f"INV-{i+1:03d}",
-            "model":        rng.choice(models_list),
-            "site":         rng.choice(sites),
-            "health":       ov_h,
-            "priority":     pri,
-            "label":        label,
-            "cap_health":   cap_h,
-            "igbt_health":  igbt_h,
-            "fan_health":   fan_h,
-            "ins_health":   ins_h,
-            "rul_days":     get_rul(ov_h),
-            "failure_mode": (
-                "thermal_fatigue"    if igbt_h == min(cap_h,igbt_h,fan_h,ins_h) else
-                "capacitor_aging"    if cap_h  == min(cap_h,igbt_h,fan_h,ins_h) else
-                "cooling_degradation"if fan_h  == min(cap_h,igbt_h,fan_h,ins_h) else
-                "insulation_failure"
-            ) if ov_h < 70 else "healthy",
+            "unit_id": unit_id, "model": now["model"], "site": now["site"],
+            "age_years": now["age_years"], "health": now["health"],
+            "change_90d": round(h["health"].iloc[-7:].mean() - h["health"].iloc[-97:-90].mean(), 1),
+            "priority": pri, "label": label, "weakest": weakest,
+            "failure_mode": MODES[weakest] if now["health"] < 70 else "None",
+            "action": ACTIONS[weakest] if now["health"] < 70 else "Next normal service",
+            "days_left": left, **{p: now[p] for p in PARTS},
         })
-    return pd.DataFrame(units).sort_values("health")
+    return pd.DataFrame(units).sort_values("health").reset_index(drop=True)
 
-fleet_df = generate_fleet_demo()
+
+@st.cache_data
+def check_forecast(days_ahead=60):
+    """Forecast today's health from data that ends `days_ahead` days ago."""
+    rows = []
+    for unit_id, h in generate_history().groupby("unit_id"):
+        known = h["health"].iloc[:-days_ahead]
+        actual = h["health"].iloc[-7:].mean()
+        rows.append({
+            "unit_id": unit_id, "actual": actual,
+            "trend": forecast(known, days_ahead),
+            "no_change": known.iloc[-7:].mean(),
+        })
+    r = pd.DataFrame(rows)
+    return {
+        "trend": float((r["trend"] - r["actual"]).abs().mean()),
+        "no_change": float((r["no_change"] - r["actual"]).abs().mean()),
+        "table": r,
+    }
+
+
+history = generate_history()
+fleet_df = fleet_today()
+
+PRIORITY_COLOURS = alt.Scale(
+    domain=["P0", "P1", "P2", "P3", "P4"],
+    range=["#dc2626", "#ea580c", "#ca8a04", "#3b82f6", "#16a34a"],
+)
+
+
+def days_text(days):
+    return "now" if days == 0 else "in over a year" if days is None or np.isnan(days) else f"in about {int(days)} days"
+
+
+def action_card(r):
+    css = {"P0": "alert-p0", "P1": "alert-p1"}.get(r["priority"], "alert-p2")
+    limit = "" if r["days_left"] == 0 else f' Reaches the service limit {days_text(r["days_left"])}.'
+    st.markdown(
+        f'<div class="{css}"><strong>{r["unit_id"]}</strong> · {r["site"]} · '
+        f'{r["label"]} · health {r["health"]:.0f}%<br>'
+        f'<strong>{r["failure_mode"]}</strong>: {r["action"]}.{limit}</div>',
+        unsafe_allow_html=True,
+    )
+
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
 with st.sidebar:
     st.markdown("## ⚡ Inverter Predictive AI")
-    st.markdown("**Fleet Health Monitoring**")
-    st.markdown("*AI-powered predictive maintenance*")
+    st.caption("Demo with synthetic data")
+    page = st.radio("Page", ["Fleet", "Unit history", "Try your own readings", "How it works"])
     st.markdown("---")
-    st.markdown("### 📊 Fleet Stats")
-    st.metric("Total Units",  len(fleet_df))
-    st.metric("Avg Health",   f"{fleet_df['health'].mean():.1f}%")
-    st.metric("Critical (P0/P1)", int((fleet_df["priority"].isin(["P0","P1"])).sum()))
-    st.markdown("---")
-    st.markdown("### 🔗 Links")
-    st.markdown("[GitHub Repo](https://github.com/PRATdoppelEK/inverter-predictive-ai)")
     st.markdown("[Author: Prateek Gaur](https://github.com/PRATdoppelEK)")
-    st.markdown("---")
-    page = st.radio("Navigation", ["🏠 Fleet Dashboard", "🔍 Unit Assessment", "📖 About"])
 
-# ── Page: Fleet Dashboard ─────────────────────────────────────────────────────
+# ── Page: Fleet ───────────────────────────────────────────────────────────────
 
-if page == "🏠 Fleet Dashboard":
-    st.markdown("# ⚡ Inverter Fleet Health Dashboard")
-    st.markdown("AI-powered predictive maintenance — DC-link Capacitor · IGBT Thermal · Fan Bearing · Insulation")
-    st.markdown("---")
+if page == "Fleet":
+    st.markdown("# Which inverters need attention first?")
+    st.caption("20 synthetic solar inverters at five sites in India, scored from one year of simulated sensor data.")
 
-    # Overview metrics
-    n_crit = int((fleet_df["priority"].isin(["P0","P1"])).sum())
-    n_warn = int((fleet_df["priority"] == "P2").sum())
-    n_ok   = int((fleet_df["priority"].isin(["P3","P4"])).sum())
+    sites = st.multiselect("Sites", list(SITES), placeholder="All sites")
+    view = fleet_df[fleet_df["site"].isin(sites)] if sites else fleet_df
 
-    c1,c2,c3,c4,c5 = st.columns(5)
-    with c1: st.metric("Total Units",    len(fleet_df))
-    with c2: st.metric("Avg Health",     f"{fleet_df['health'].mean():.1f}%")
-    with c3: st.metric("🔴 Critical",    n_crit)
-    with c4: st.metric("🟡 Warning",     n_warn)
-    with c5: st.metric("✅ Healthy",     n_ok)
+    urgent = view[view["priority"].isin(["P0", "P1"])]
+    soon = view[(view["days_left"] > 0) & (view["days_left"] <= 180)]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Units", len(view))
+    c2.metric("Need service now", len(urgent), help="Priority P0 or P1: health below 50")
+    c3.metric("Next 6 months", len(soon), help="Trend reaches health 50 within 180 days")
+    c4.metric("Average health", f"{view['health'].mean():.0f}%")
 
-    # Critical alerts
-    critical = fleet_df[fleet_df["priority"].isin(["P0","P1"])]
-    if not critical.empty:
-        st.markdown("### 🚨 Active Alerts")
-        for _, r in critical.iterrows():
-            css = "alert-p0" if r["priority"]=="P0" else "alert-p1"
-            st.markdown(
-                f'<div class="{css}"><strong>{r["unit_id"]}</strong> — '
-                f'{r["label"]} | Health: {r["health"]}% | '
-                f'Failure: {r["failure_mode"].replace("_"," ").title()} | '
-                f'RUL: {r["rul_days"]} days</div>',
-                unsafe_allow_html=True
-            )
+    st.markdown("### Action list")
+    if urgent.empty:
+        st.success("No unit at these sites needs service now.")
+    for _, r in urgent.iterrows():
+        action_card(r)
+    planned = view[view["priority"] == "P2"]
+    if not planned.empty:
+        with st.expander(f"Plan ahead: {len(planned)} more units"):
+            for _, r in planned.iterrows():
+                action_card(r)
 
-    st.markdown("---")
-
-    # Fleet health bar chart
-    st.markdown("### 📊 Fleet Health Overview")
-    chart_df = fleet_df.set_index("unit_id")[["health"]].copy()
-    st.bar_chart(chart_df, color="#2563eb")
-
-    # Full fleet table
-    st.markdown("### 🏭 All Units")
-    display = fleet_df[[
-        "unit_id","model","site","health","label","failure_mode",
-        "rul_days","cap_health","igbt_health","fan_health","ins_health"
-    ]].rename(columns={
-        "unit_id":"Unit","model":"Model","site":"Site",
-        "health":"Health%","label":"Status","failure_mode":"Failure Mode",
-        "rul_days":"RUL(d)","cap_health":"Cap%",
-        "igbt_health":"IGBT%","fan_health":"Fan%","ins_health":"Ins%"
-    })
-    st.dataframe(display.round(1), hide_index=True, use_container_width=True)
-
-    # Priority distribution
-    st.markdown("### 🔀 Priority Distribution")
-    p_counts = fleet_df["priority"].value_counts().reindex(
-        ["P0","P1","P2","P3","P4"], fill_value=0
+    st.markdown("### Which part is the problem?")
+    st.caption("Health of each part, worst unit at the top. Red means worn.")
+    parts = view.melt(id_vars="unit_id", value_vars=list(PARTS), var_name="part", value_name="score")
+    parts["part"] = parts["part"].map(PARTS)
+    base = alt.Chart(parts).encode(
+        x=alt.X("part:N", title=None, sort=list(PARTS.values()),
+                axis=alt.Axis(orient="top", labelAngle=0)),
+        y=alt.Y("unit_id:N", title=None, sort=list(view["unit_id"])),
     )
-    st.bar_chart(p_counts)
+    cells = base.mark_rect().encode(
+        color=alt.Color("score:Q", title="Health %",
+                        scale=alt.Scale(domain=[0, 50, 100], range=["#b91c1c", "#fde68a", "#15803d"])),
+        tooltip=["unit_id", "part", alt.Tooltip("score:Q", format=".0f")],
+    )
+    numbers = base.mark_text(fontSize=12).encode(
+        text=alt.Text("score:Q", format=".0f"),
+        color=alt.condition("datum.score < 25 || datum.score > 80", alt.value("white"), alt.value("#1f2937")),
+    )
+    st.altair_chart((cells + numbers).properties(height=max(120, 26 * len(view))))
 
-# ── Page: Unit Assessment ─────────────────────────────────────────────────────
+    st.markdown("### Health by age")
+    st.caption("Older units are usually worse, but heat, load, dust and humidity matter too.")
+    st.altair_chart(alt.Chart(view).mark_circle(size=160, opacity=0.9).encode(
+        x=alt.X("age_years:Q", title="Years in service"),
+        y=alt.Y("health:Q", title="Overall health %", scale=alt.Scale(domain=[0, 100])),
+        color=alt.Color("priority:N", title="Priority", scale=PRIORITY_COLOURS),
+        tooltip=["unit_id", "site", "model", "health", "failure_mode"],
+    ).properties(height=320))
 
-elif page == "🔍 Unit Assessment":
-    st.markdown("# 🔍 Single Unit Health Assessment")
-    st.markdown("Enter inverter sensor readings to get an instant health assessment.")
+    with st.expander("All units as a table"):
+        table = view[["unit_id", "site", "model", "age_years", "health", "change_90d",
+                      "priority", "failure_mode", *PARTS]]
+        st.dataframe(table, hide_index=True, column_config={
+            "unit_id": "Unit", "site": "Site", "model": "Model", "age_years": "Age (years)",
+            "health": st.column_config.ProgressColumn("Health %", min_value=0, max_value=100, format="%.0f"),
+            "change_90d": "Change in 90 days", "priority": "Priority", "failure_mode": "Likely fault",
+            **PARTS,
+        })
+
+# ── Page: Unit history ────────────────────────────────────────────────────────
+
+elif page == "Unit history":
+    st.markdown("# How did this unit get here?")
+    # open with a unit that is still running but will reach the limit soon
+    due = fleet_df[fleet_df["days_left"] > 0]["days_left"]
+    unit = st.selectbox("Unit (worst first)", fleet_df["unit_id"],
+                        index=int(due.idxmin()) if len(due) else 0)
+    now = fleet_df.set_index("unit_id").loc[unit]
+    h = history[history["unit_id"] == unit]
+
+    st.caption(f"{now['model']} · {now['site']} · {now['age_years']} years in service")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Health today", f"{now['health']:.0f}%", f"{now['change_90d']:+.0f} points in 90 days")
+    c2.metric("Priority", now["priority"])
+    c3.metric("Weakest part", PARTS[now["weakest"]])
+    c4.metric("Service limit", days_text(now["days_left"]).removeprefix("in ").replace("about ", "").replace("now", "Reached").replace("over a", "Over a"),
+              help="When the trend of the last 60 days reaches health 50")
+
+    st.markdown("### Overall health and forecast")
+    ahead = np.arange(0, 121, 5)
+    future = pd.DataFrame({"day": ahead, "health": [forecast(h["health"], int(d)) for d in ahead]})
+    x = alt.X("day:Q", title="Days from today", scale=alt.Scale(nice=False))
+    y = alt.Y("health:Q", title="Overall health %", scale=alt.Scale(domain=[0, 100]))
+    past_line = alt.Chart(h).mark_line(color="#2563eb").encode(x=x, y=y)
+    next_line = alt.Chart(future).mark_line(color="#2563eb", strokeDash=[6, 5]).encode(x=x, y=y)
+    limit = alt.Chart(pd.DataFrame({"y": [ACTION_LIMIT]})).mark_rule(color="#dc2626").encode(y="y:Q")
+    st.altair_chart((past_line + next_line + limit).properties(height=320))
+    st.caption("Solid: last year. Dashed: trend of the last 60 days, extended. Red line: service limit.")
+
+    st.markdown("### Health of each part")
+    parts = h.melt(id_vars="day", value_vars=list(PARTS), var_name="part", value_name="score")
+    parts["part"] = parts["part"].map(PARTS)
+    st.altair_chart(alt.Chart(parts).mark_line().encode(
+        x=x, y=alt.Y("score:Q", title="Health %", scale=alt.Scale(domain=[0, 100])),
+        color=alt.Color("part:N", title=None, sort=list(PARTS.values()), scale=alt.Scale(
+            domain=list(PARTS.values()), range=["#7c3aed", "#ea580c", "#0891b2", "#4d7c0f"])),
+    ).properties(height=320))
+    if now["health"] < 70:
+        st.info(f"Suggested next step: {now['action']}.")
+
+# ── Page: Try your own readings ───────────────────────────────────────────────
+
+elif page == "Try your own readings":
+    st.markdown("# Try your own readings")
+    st.markdown("Move the sliders to see how each reading changes the health scores and the priority.")
     st.markdown("---")
 
     col1, col2 = st.columns(2)
@@ -259,10 +417,9 @@ elif page == "🔍 Unit Assessment":
 
     css = ("alert-p0" if pri=="P0" else "alert-p1" if pri=="P1"
            else "alert-p2" if pri=="P2" else "alert-ok")
-    rul = get_rul(ov_h)
     st.markdown(
         f'<div class="{css}"><strong>{label}</strong> — '
-        f'Overall Health: {ov_h}% | Estimated RUL: {rul} days</div>',
+        f'overall health {ov_h}%</div>',
         unsafe_allow_html=True
     )
 
@@ -285,52 +442,46 @@ elif page == "🔍 Unit Assessment":
     for rec in recs:
         st.markdown(f"• {rec}")
 
-# ── Page: About ───────────────────────────────────────────────────────────────
+# ── Page: How it works ────────────────────────────────────────────────────────
 
-elif page == "📖 About":
-    st.markdown("# ⚡ Inverter Predictive AI")
-    st.markdown("---")
+elif page == "How it works":
+    st.markdown("# How it works")
+    result = check_forecast()
     st.markdown("""
-## About This Project
+1. **Simulated wear.** Each part ages for its own reasons: heat and load for capacitor and
+   IGBT, dust for the fan, humidity for the insulation.
+2. **Health scores.** Readings such as ESR, junction temperature, vibration and insulation
+   resistance become a score from 0 to 100, using hand-weighted formulas.
+3. **Overall health** = 70% weighted average + 30% weakest part, so one bad part is not hidden.
+4. **Forecast.** A straight line through the last 60 days shows when a unit reaches the service limit.
+""")
 
-**inverter-predictive-ai** is an AI-powered predictive maintenance system for
-solar inverters and Battery Energy Storage Systems (BESS) in the Indian market.
+    st.markdown("### Is the forecast better than guessing?")
+    st.markdown("Test: predict today's health using only data that ends 60 days ago.")
+    c1, c2 = st.columns(2)
+    c1.metric("Average error, trend forecast", f"{result['trend']:.1f} points")
+    c2.metric("Average error, \"nothing changes\"", f"{result['no_change']:.1f} points")
 
-### What it monitors
+    st.markdown("### Limits of this demo")
+    st.markdown("""
+- All data is synthetic. Good results here do not prove that real failures are predicted.
+- Wear is simulated as a smooth curve, which makes the forecast test easier than real life.
+- The scores are engineering rules, not a trained machine-learning model.
+- Site conditions and part lifetimes are illustrative assumptions, not measurements.
+- Next step with real data: check the scores against service records, then train a model
+  and compare it with these rules.
+""")
 
-| Component | Failure Mode | Key Signal |
+    st.markdown("### Priorities")
+    st.markdown("""
+| Priority | Health | Response |
 |---|---|---|
-| DC-link Capacitor | Aging, dielectric breakdown | ESR drift |
-| IGBT Module | Thermal fatigue, bond wire | Junction temperature |
-| Cooling Fan | Bearing wear | RPM drop + vibration |
-| Insulation | Moisture ingress, ground fault | IR resistance drop |
-
-### Alert Priority System
-
-| Priority | Meaning | Response |
-|---|---|---|
-| 🔴 P0 | Shutdown risk | Same day |
-| 🟠 P1 | Service within 48h | Dispatch engineer |
-| 🟡 P2 | Schedule in 2 weeks | Plan maintenance |
-| 🔵 P3 | Monitor | Next service visit |
-| ✅ P4 | All nominal | Continue monitoring |
-
-### Business Case
-- Average unplanned failure cost: ₹2–5 lakh per incident
-- Detection lead time: 2–4 weeks before failure
-- Applicable to: 50kW–500kW inverter fleets across India
-
-### Author
-**Prateek Gaur** — ML Engineer & Energy Engineering M.Sc. (TU Berlin), Munich
-
-[GitHub](https://github.com/PRATdoppelEK) | [inverter-predictive-ai](https://github.com/PRATdoppelEK/inverter-predictive-ai)
+| 🔴 P0 | below 30 | Same day, stop the unit |
+| 🟠 P1 | 30 to 49 | Service within 48 hours |
+| 🟡 P2 | 50 to 69 | Plan within 2 weeks |
+| 🔵 P3 | 70 to 84 | Check at next visit |
+| ✅ P4 | 85 and above | Normal monitoring |
 """)
 
 st.markdown("---")
-st.markdown(
-    "<div style='text-align:center;color:#9ca3af;font-size:12px;'>"
-    "inverter-predictive-ai · Built by Prateek Gaur · "
-    "<a href='https://github.com/PRATdoppelEK'>github.com/PRATdoppelEK</a>"
-    "</div>",
-    unsafe_allow_html=True,
-)
+st.caption("inverter-predictive-ai · Prateek Gaur · Synthetic data")
